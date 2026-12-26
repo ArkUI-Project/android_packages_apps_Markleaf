@@ -1,0 +1,119 @@
+// Copyright (C) 2026 The ArkUI Project; SPDX-License-Identifier: Apache-2.0
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Markleaf notes fork (display name Ark笔记) with on-device heavy meeting transcription.
+// The APK is built with Gradle from the fork; Soong re-signs it with the platform
+// certificate so it can read /product/etc/arkvoice/heavy as a system app.
+android_app_import {
+    name: "Markleaf",
+    apk: "Markleaf.apk",
+    certificate: "platform",
+    system_ext_specific: true,
+    dex_preopt: {
+        enabled: false,
+    },
+    required: [
+        "MarkleafHeavySttModels",
+        "MarkleafHeavySttLicenses",
+        "markleaf-default-permissions",
+    ],
+    licenses: ["MarkleafAppLicense", "MarkleafHeavySttLicense"],
+}
+
+prebuilt_etc {
+    name: "markleaf-default-permissions",
+    src: "permissions/org.markleaf.notes.xml",
+    relative_install_path: "default-permissions",
+    filename_from_src: true,
+    system_ext_specific: true,
+}
+
+license {
+    name: "MarkleafAppLicense",
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: [
+        "licenses/Markleaf-Apache-2.0.txt",
+        "licenses/README.md",
+        "NOTICE",
+    ],
+}
+
+// Full notice set for the app and its heavy STT runtime (sherpa-onnx JNI also
+// statically links ONNX Runtime and eSpeak NG; see runtime/espeak-ng-SOURCE-OFFER.md).
+license {
+    name: "MarkleafHeavySttLicense",
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+        "SPDX-license-identifier-MIT",
+        "SPDX-license-identifier-GPL-3.0-or-later",
+        "SPDX-license-identifier-BSD-2-Clause",
+        "ArkuiFunASRModelLicenseV11",
+    ],
+    license_text: [
+        "licenses/heavy/SenseVoiceSmall-MODEL_LICENSE.md",
+        "licenses/heavy/Silero-VAD-LICENSE.txt",
+        "licenses/heavy/Streaming-Zipformer-NOTICE.txt",
+        "licenses/heavy/SOURCES.md",
+        "licenses/runtime/sherpa-onnx-LICENSE.txt",
+        "licenses/runtime/ONNX-Runtime-LICENSE.txt",
+        "licenses/runtime/ONNXRuntime-ThirdPartyNotices.txt",
+        "licenses/runtime/sherpa-onnx-NOTICE.txt",
+        "licenses/runtime/espeak-ng-GPL-3.0.txt",
+        "licenses/runtime/espeak-ng-SOURCE-OFFER.md",
+        "licenses/dependencies/CommonMark-BSD-2-Clause.txt",
+        "licenses/dependencies/THIRD-PARTY-DEPENDENCIES.md",
+    ],
+}
+
+license_kind {
+    name: "ArkuiFunASRModelLicenseV11",
+    conditions: ["notice", "restricted"],
+}
+
+license {
+    name: "MarkleafHeavySttModelLicense",
+    license_kinds: [
+        "SPDX-license-identifier-Apache-2.0",
+        "SPDX-license-identifier-MIT",
+        "ArkuiFunASRModelLicenseV11",
+    ],
+    license_text: [
+        "licenses/heavy/SenseVoiceSmall-MODEL_LICENSE.md",
+        "licenses/heavy/Silero-VAD-LICENSE.txt",
+        "licenses/heavy/Streaming-Zipformer-NOTICE.txt",
+    ],
+}
+
+// Heavy meeting STT models, installed next to ArkVoice's stt/tts under
+// /product/etc/arkvoice/heavy (see ModelLocator). pyannote and CAM++ were removed:
+// speaker diarisation/embeddings are disabled (native crash) and no longer shipped.
+prebuilt_etc {
+    name: "MarkleafHeavySttModels",
+    product_specific: true,
+    relative_install_path: "arkvoice/heavy",
+    srcs: [
+        "models/heavy/sense-voice-int8.onnx",
+        "models/heavy/tokens.txt",
+        "models/heavy/silero_vad.onnx",
+        "models/heavy/SHA256SUMS",
+    ],
+    licenses: ["MarkleafHeavySttModelLicense"],
+}
+
+// Model licences and sources alongside the models, for inspection on device.
+prebuilt_etc {
+    name: "MarkleafHeavySttLicenses",
+    product_specific: true,
+    relative_install_path: "arkvoice/heavy/licenses",
+    srcs: [
+        "licenses/heavy/SenseVoiceSmall-MODEL_LICENSE.md",
+        "licenses/heavy/Silero-VAD-LICENSE.txt",
+        "licenses/heavy/Streaming-Zipformer-NOTICE.txt",
+        "licenses/heavy/SOURCES.md",
+    ],
+    licenses: ["MarkleafHeavySttModelLicense"],
+}
