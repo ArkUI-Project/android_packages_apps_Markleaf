@@ -1,0 +1,808 @@
+name: Android Build
+
+on:
+  push:
+    branches: [ main ]
+    tags:
+      - 'v*'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      record_roborazzi:
+        description: 'Record Roborazzi golden images on this Linux runner and upload them as an artifact (commit them locally to update goldens to the canonical CI rendering).'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # 잡마다 상한을 둔다. 한 번 오염된 테스트 JVM이 뒤의 Compose 테스트를 전부
+    # 60초 유휴 타임아웃에 걸어 release 잡이 1시간 39분을 돈 적이 있다(#262 `## v2.51.0`,
+    # 런 35517150796). 기준은 v2.53.2 태그 런에서 잰 소요 시간이다 — build 8분 40초(→40,
+    # 약 4.6배) · release 8분 30초(→45, 약 5.3배). 에뮬레이터 두 잡(launch-smoke 3분 5초,
+    # instrumented-tests 3분 50초)은 40이다: launch-smoke.sh 는 부팅 준비를 최대 3분씩
+    # 네 번, 설치를 세 번까지 기다리므로 정상적인 재시도 경로만 더해도 30분 가까이 된다.
+    # 캐시가 비어도 여유가 있고 hang은 끊긴다.
+    timeout-minutes: 40
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      # 태그가 있어야 verify-release-notes.ps1 이 태그된 버전마다 CHANGELOG 섹션이
+      # 남아 있는지 볼 수 있다(#262). 얕은 체크아웃은 받아 온 커밋을 가리키는 태그만
+      # 따라오고 — `fetch-tags: true` 는 `--no-tags` 를 빼 줄 뿐이라 태그가 0개였다
+      # (#571 Codex) — 태그가 없으면 그 검사는 통과 대신 실패한다. 전체 이력은
+      # pack 으로 110 MiB 남짓이다.
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # 버전 표기·릴리스 노트 검사는 Gradle 앞에 둔다. 초 단위로 끝나고, 릴리스
+      # 준비 커밋에서 빠뜨리기 가장 쉬운 것들이라 먼저 실패하는 편이 낫다.
+      # 언어 목록(config/locales.tsv)과 실제 표면이 맞는지 먼저 본다. 목록이
+      # 일곱 군데에 복사돼 있었을 때는 새 언어가 절반만 들어가도 통과했고,
+      # 그 절반은 아무 게이트도 보지 않는 표면이었다 (#294, #329).
+      - name: Verify locale manifest (declared languages vs files)
+        run: pwsh -File scripts/verify-locales.ps1
+
+      - name: Verify public version strings (landing + README)
+        run: pwsh -File scripts/verify-landing-versions.ps1
+
+      - name: Verify release notes (fastlane changelogs + CHANGELOG parity)
+        run: pwsh -File scripts/verify-release-notes.ps1
+
+      # 이 검사가 build job 에 있는 것이 요점이다. `gh release create` 의 파일
+      # 인자는 release job 에만 있고 release job 은 PR 에서 skip 되므로, 인자와
+      # 실제 산출물이 어긋나도 태그를 밀기 전에는 아무것도 실패하지 않는다 —
+      # #244 에서 mapping 생성 스텝을 지우면서 인자를 남겼다면 태그가 공개된
+      # 뒤에 깨졌을 것이다. 여기서 돌리면 그 실패가 PR 로 앞당겨진다.
+      - name: Verify release asset list (workflow vs staging vs docs)
+        run: pwsh -File scripts/verify-release-assets.ps1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # Robolectric downloads its android-all jars from Maven Central at test time,
+      # outside Gradle's cache. Central answered HTTP 429 to those fetches on
+      # 2026-12-09 and twice on 2026-12-13 (runs 49099300886, 49123418446),
+      # failing `Run tests` before any test ran. Keep the jars between runs.
+      - name: Cache Robolectric android-all jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-jars-${{ runner.os }}-4.16.1
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build with Gradle
+        run: ./gradlew assembleDebug
+
+      - name: Verify debug APK exists
+        run: |
+          test -f app/build/outputs/apk/debug/app-debug.apk
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Run tests
+        id: unit-tests
+        # failFast: stop at the first failing test. See app/build.gradle.kts for why.
+        run: ./gradlew test -Pmarkleaf.testFailFast=true
+
+      - name: Upload unit test report on failure
+        if: failure() && steps.unit-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-report-build
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+          if-no-files-found: warn
+          # The log alone kept only one stack frame of the 2026-09 Compose-test
+          # flake (#262); this keeps the report that has the rest. A week outlives
+          # any run worth re-opening.
+          retention-days: 7
+
+      - name: Verify Roborazzi snapshots (visual regression)
+        run: ./gradlew verifyRoborazziDebug
+
+      - name: Upload Roborazzi diff artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: roborazzi-diff-images
+          path: |
+            app/build/outputs/roborazzi/
+            app/build/reports/roborazzi/
+          if-no-files-found: ignore
+          # Only uploaded when the visual check fails, and only useful while
+          # someone is looking at that failure. A week outlives any run worth
+          # re-opening; the goldens themselves live in the repository (#247).
+          retention-days: 7
+
+      - name: Run release lint (hard gate)
+        run: ./gradlew :app:lintRelease
+
+      - name: Upload lint report on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lint-report-release
+          path: app/build/reports/lint-results-release.html
+          if-no-files-found: ignore
+          # Same reasoning as the Roborazzi diffs: a failure-only report that is
+          # read while the failure is fresh, or not at all (#247).
+          retention-days: 7
+
+      - name: Build release APK with R8 (hard gate, unsigned ok)
+        run: ./gradlew :app:assembleRelease
+
+      - name: Verify release APK exists and is non-empty
+        run: |
+          APK="$(python3 -c 'import glob, os, sys; preferred = ["app/build/outputs/apk/release/app-release.apk", "app/build/outputs/apk/release/app-release-unsigned.apk"]; paths = [p for p in preferred if os.path.isfile(p)] or sorted(glob.glob("app/build/outputs/apk/release/*.apk")); print(paths[0] if paths else ""); sys.exit(0 if paths else 1)')"
+          test -f "$APK"
+          test -s "$APK"
+          ls -lh "$APK"
+
+      - name: Upload R8 mapping artifact (build job)
+        uses: actions/upload-artifact@v7
+        with:
+          name: markleaf-r8-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          # PR·push 검증마다 새로 생기는 사본이라 사후 추적 가치가 없다.
+          # 릴리스 시점 mapping 은 release job 이 따로 보관한다.
+          retention-days: 7
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: markleaf-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          # 검증용 임시 산출물이라 기본 90일까지 둘 이유가 없다. 릴리스 산출물
+          # (aab / mapping) 과 달리 사후 추적에도 쓰이지 않으므로 7일로 줄인다.
+          retention-days: 7
+
+      # 속성 게이트(D074)의 양방향을 실제로 확인하는 유일한 자리다. CI가 평소에
+      # `-Pmarkleaf.updater=true`로 도는 곳이 없으므로, 이 스텝이 없으면 게이트는 영원히
+      # 검증되지 않은 채 남는다. store 방향이 새면 F-Droid·Play 산출물에 INTERNET이 실려
+      # 나가므로 hard gate로 둔다.
+      #
+      # **이 잡의 마지막에 있는 이유**: 사이드로드 빌드는 플레이버와 달리 store 빌드와 같은
+      # `app/build/outputs/apk/debug/app-debug.apk`에 쓴다. 위의 업로드보다 먼저 돌면 업로드되는
+      # 산출물이 사이드로드 빌드로 바뀐다 — 릴리스 워크플로가 똑같이 조심해야 하는 함정이고,
+      # 여기서 먼저 마주쳤다.
+      #
+      # 병합 매니페스트를 매번 지우고 다시 만든다. 남아 있는 파일을 그대로 읽으면 Gradle이
+      # 태스크를 건너뛴 경우에도 통과해 버린다 — fail-closed로 둔다.
+      - name: Verify the sideload gate (INTERNET only with the property)
+        run: |
+          set -euo pipefail
+          MERGED=app/build/intermediates/merged_manifest/debug/processDebugMainManifest/AndroidManifest.xml
+
+          rm -f "$MERGED"
+          ./gradlew :app:processDebugMainManifest
+          test -f "$MERGED"
+          if grep -q "android.permission.INTERNET" "$MERGED"; then
+            echo "스토어 빌드의 병합 매니페스트에 INTERNET이 있다 — 게이트가 새고 있다"
+            exit 1
+          fi
+          echo "store build: no INTERNET (as promised in AGENT_SPEC 15.9)"
+
+          rm -f "$MERGED"
+          ./gradlew :app:processDebugMainManifest -Pmarkleaf.updater=true
+          test -f "$MERGED"
+          if ! grep -q "android.permission.INTERNET" "$MERGED"; then
+            echo "사이드로드 빌드의 병합 매니페스트에 INTERNET이 없다 — 게이트가 동작하지 않는다"
+            exit 1
+          fi
+          echo "sideload build: INTERNET present"
+
+          # 매니페스트만 보면 소스 디렉터리 게이트(`src/sideload/java`)가 깨져도 초록으로 남고,
+          # 게이트를 켠 빌드가 컴파일되는지도 알 수 없다. 실제로 한 번 빌드해서 확인한다.
+          ./gradlew :app:assembleDebug -Pmarkleaf.updater=true
+
+          # 업데이터 단위 테스트는 게이트 뒤(`src/sideloadTest/java`)에 있으므로 위의 `Run tests`
+          # 스텝에서는 컴파일조차 되지 않는다. 여기가 그것들이 실제로 도는 유일한 자리다.
+          ./gradlew :app:testDebugUnitTest -Pmarkleaf.updater=true
+
+  # 앱이 실제로 뜨는지만 본다. **의도적으로 비필수(continue-on-error)로 남긴다.**
+  # #277 이 `adb install`/`pm path` 경합을 고쳐 한동안 안정적이었으나, 2026-08-05
+  # 하루에 여덟 런 중 두 런이 실패했다 — 앱 코드가 동일하거나 문서만 바뀐 변경에서,
+  # 매번 시스템 서비스가 끊기는 시그니처였다(`Can't find service: package`,
+  # `Failure calling service activity: Broken pipe (32)`, 에뮬레이터 부팅에 각각
+  # 355 초·382 초). 앱이 실행되다 죽은 게 아니라 러너의 system_server 가 죽은 것이라,
+  # 이 잡을 필수로 걸면 러너 상태가 머지를 막게 된다.
+  #
+  # 같은 날 같은 런의 instrumented-tests 는 8/8 통과했다. 그래서 승격 대상은
+  # 그쪽이고(아래), 이 잡은 자문으로 남는다. 여기가 빨간데 instrumented-tests 가
+  # 초록이면 러너를 먼저 의심할 것 — 재실행 한 번이면 대개 갈린다.
+  launch-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: build
+    continue-on-error: true
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build debug APK for smoke launch
+        run: ./gradlew assembleDebug
+
+      # instrumented-tests 와 같은 이유로 /dev/kvm 을 연다. 이 잡에는 이 스텝이
+      # 빠져 있어서 에뮬레이터가 `ProbeKVM: This user doesn't have permissions to
+      # use KVM` 뒤 하드웨어 가속 없이 돌았고, 그 속도에서는 75초짜리 첫 설치 도중
+      # system_server 가 재시작됐다 — #454·#458 의 Broken pipe 가 그것이다.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Launch app on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_4
+          script: |
+            chmod +x .github/scripts/launch-smoke.sh
+            ./.github/scripts/launch-smoke.sh
+
+  # 계측 테스트. `connectedDebugAndroidTest` 는 GitHub 호스티드 에뮬레이터에서
+  # 동작하지 않는다 — ddmlib 의 PropertyFetcher 가 API 레벨을 못 받아와서 Gradle 이
+  # "0 of which were compatible" 로 끝난다(#235, 네 번 재현). 관리형 기기(AGP
+  # managed device)는 그 탐색 경로를 아예 지나가지 않고 AGP 가 직접 에뮬레이터를
+  # 띄우고 붙이고 내린다.
+  #
+  # **필수 체크다.** 2026-08-05 에 승격했다 — "몇 번 연속 초록을 확인한 뒤에"라는
+  # 조건을 채웠기 때문이다: 2026-08-03 이전 여섯 런 연속 통과에 더해, 2026-08-05
+  # 하루 여덟 런을 8/8 통과했다. 같은 날 launch-smoke 가 두 번 실패한 것과 대비되는데,
+  # 두 잡은 에뮬레이터를 띄우는 경로가 다르다 — 이쪽은 AGP managed device 라 AGP 가
+  # 직접 띄우고 붙이고 내리고, 저쪽은 reactivecircus 액션이다.
+  #
+  # 승격하는 이유는 안정성만이 아니라 **무엇을 단언하느냐**다. 이 잡은 #235 의 Room
+  # 마이그레이션 어서션을 돌리므로, 깨진 마이그레이션은 사용자 데이터 손실이고
+  # 비필수로 두면 그것이 머지를 막지 못한다. launch-smoke 는 "앱이 뜬다"만 본다.
+  #
+  # 여기가 러너 문제로 빨개져 머지가 막히면, 원인을 확인한 뒤 재실행할 것.
+  # continue-on-error 를 되돌리는 것은 게이트를 없애는 것이므로 마지막 수단이다.
+  instrumented-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: build
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # 러너에 /dev/kvm 은 있지만 기본 권한이 막혀 있다. 열어 주지 않으면
+      # 에뮬레이터가 소프트웨어 렌더링으로 떨어져 사실상 쓸 수 없다.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # 관리형 기기는 실행 시점에 시스템 이미지를 직접 설치한다. 러너 이미지에
+      # 그 라이선스는 수락돼 있지 않아서, 없으면 `ciAtdApi30Setup` 이
+      # LicenceNotAcceptedException 으로 죽는다
+      # (system-images;android-30;aosp_atd;x86).
+      - name: Accept Android SDK licences
+        run: |
+          sdkmanager="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)"
+          test -n "$sdkmanager" || { echo "sdkmanager not found under $ANDROID_HOME/cmdline-tools"; exit 1; }
+          yes | "$sdkmanager" --licenses > /dev/null
+
+      # 정상 런은 3~4.5분이다(2026-11-15~19 녹색 런 15개). #597 런 44331961431 에서는
+      # 44/71 에서 멈춘 채 잡 타임아웃(40분)까지 37분을 기다렸다가 취소됐고, 재실행은
+      # 통과했다(#262 v2.74.0). 스텝에 따로 상한을 두어 멈춤이 15분 안에 끝나게 하고,
+      # 아래 리포트 업로드(if: always())가 멈춘 지점을 남기게 한다.
+      - name: Run instrumented tests on a managed device
+        timeout-minutes: 15
+        run: ./gradlew :app:ciAtdApi30DebugAndroidTest
+
+      - name: Upload instrumented test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: instrumented-test-report
+          path: app/build/reports/androidTests/
+          if-no-files-found: warn
+          retention-days: 7
+
+  record-roborazzi:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.record_roborazzi == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Record Roborazzi golden images on Linux runner
+        run: ./gradlew recordRoborazziDebug
+
+      - name: Upload regenerated goldens as artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: roborazzi-goldens-linux
+          path: app/src/test/snapshots/roborazzi/
+          if-no-files-found: error
+          # Longer than the failure-only artifacts: this one is downloaded and
+          # committed by hand, so it has to survive the gap between dispatching
+          # the run and getting round to the commit. Still not 90 days — once
+          # committed the goldens are in the repository (#247).
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    # 태그 push 에서도 build 가 돌지만, needs 가 없으면 둘이 병렬로 달려서 게이트가
+    # 빨개져도 릴리스가 그대로 발행된다. release 는 자체적으로 test 만 재실행하므로
+    # lintRelease·verifyRoborazziDebug·버전 표기 검사는 아무도 확인하지 않은 채
+    # 지나간다. 릴리스가 몇 분 늦어지는 대신 게이트를 실제 게이트로 만든다 (#184).
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      MARKLEAF_RELEASE_CERT_SHA256: 0be97352a650c3d1a3d2332fd18afc44e0c95a4abca347e9250a2b8a7eecf91a
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # Robolectric downloads its android-all jars from Maven Central at test time,
+      # outside Gradle's cache. Central answered HTTP 429 to those fetches on
+      # 2026-12-09 and twice on 2026-12-13 (runs 49099300886, 49123418446),
+      # failing `Run tests` before any test ran. Keep the jars between runs.
+      - name: Cache Robolectric android-all jars
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-jars-${{ runner.os }}-4.16.1
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Restore release keystore
+        env:
+          MARKLEAF_RELEASE_KEYSTORE_BASE64: ${{ secrets.MARKLEAF_RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$MARKLEAF_RELEASE_KEYSTORE_BASE64"
+          mkdir -p release
+          printf '%s' "$MARKLEAF_RELEASE_KEYSTORE_BASE64" | base64 -d > release/markleaf-release.p12
+          test -s release/markleaf-release.p12
+
+      - name: Run tests
+        id: unit-tests
+        run: ./gradlew test -Pmarkleaf.testFailFast=true
+
+      - name: Upload unit test report on failure
+        if: failure() && steps.unit-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-test-report-release
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Build signed release APK and Play Console AAB
+        env:
+          MARKLEAF_RELEASE_STORE_FILE: release/markleaf-release.p12
+          MARKLEAF_RELEASE_STORE_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_STORE_PASSWORD }}
+          MARKLEAF_RELEASE_KEY_ALIAS: ${{ secrets.MARKLEAF_RELEASE_KEY_ALIAS }}
+          MARKLEAF_RELEASE_KEY_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_KEY_PASSWORD }}
+          ORG_GRADLE_PROJECT_markleaf.requireReleaseSigning: "true"
+        run: ./gradlew :app:assembleRelease
+
+      # The AAB exists for exactly one consumer, Play Console: an .aab cannot be
+      # sideloaded, and D062 keeps it off the Release for that reason. It costs a
+      # couple of minutes per tag, so its three steps sit behind the repository
+      # variable MARKLEAF_PLAY_AAB.
+      #
+      # The variable has been 'true' since 2026-11-26 (D100): every release goes
+      # to Play's Alpha (closed testing) track, uploaded from the
+      # markleaf-release-aab artifact below. Production is not uploaded, so the
+      # public listing still serves an old build. Unset the variable and the
+      # three steps are skipped again; they were gated rather than deleted on
+      # the #211/#212 precedent D067 cites.
+      - name: Build Play Console AAB
+        if: vars.MARKLEAF_PLAY_AAB == 'true'
+        env:
+          MARKLEAF_RELEASE_STORE_FILE: release/markleaf-release.p12
+          MARKLEAF_RELEASE_STORE_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_STORE_PASSWORD }}
+          MARKLEAF_RELEASE_KEY_ALIAS: ${{ secrets.MARKLEAF_RELEASE_KEY_ALIAS }}
+          MARKLEAF_RELEASE_KEY_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_KEY_PASSWORD }}
+          ORG_GRADLE_PROJECT_markleaf.requireReleaseSigning: "true"
+        run: ./gradlew :app:bundleRelease
+
+      - name: Verify release signing certificate
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            APK="$(python3 -c 'import glob, os, sys; paths = sorted(p for p in glob.glob("app/build/**/*.apk", recursive=True) if "release" in os.path.basename(p).lower() or "/release/" in p.replace("\\", "/").lower()); print(paths[0] if paths else ""); sys.exit(0 if paths else 1)')"
+          fi
+          test -f "$APK"
+          # 아래 스텝들이 같은 경로를 다시 찾아내지 않게 여기서 한 번만 정한다. 사이드로드
+          # 빌드가 이 파일을 덮어쓰기 때문에, "어느 파일이 store 산출물이었는가"는 덮어쓰기
+          # 전에 확정해 두어야 하는 사실이다.
+          printf 'STORE_APK=%s\n' "$APK" >> "$GITHUB_ENV"
+          APKSIGNER="$ANDROID_HOME/build-tools/$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/apksigner"
+          "$APKSIGNER" verify --print-certs "$APK" > signing-report.txt
+          cat signing-report.txt
+          ACTUAL_SHA256="$(awk -F': ' '/certificate SHA-256 digest/ { print tolower($3); exit }' signing-report.txt)"
+          EXPECTED_SHA256="$(printf '%s' "$MARKLEAF_RELEASE_CERT_SHA256" | tr 'A-F' 'a-f')"
+          printf 'ACTUAL_SHA256=%s\n' "$ACTUAL_SHA256"
+          printf 'EXPECTED_SHA256=%s\n' "$EXPECTED_SHA256"
+          test -n "$ACTUAL_SHA256"
+          test "$ACTUAL_SHA256" = "$EXPECTED_SHA256"
+
+      # **사이드로드 빌드는 store 빌드와 같은 출력 경로에 쓴다.** 채널을 가르는 것이
+      # 플레이버가 아니라 Gradle 속성이기 때문이다(D074) — 변형이 생기지 않으므로 두 빌드가
+      # 모두 `app/build/outputs/apk/release/app-release.apk`와 같은 `mapping.txt`를 만든다.
+      # 그래서 store 산출물을 먼저 꺼내 두고 사이드로드 빌드는 그 뒤에 돌린다. 순서를
+      # 뒤집으면 F-Droid가 재현 빌드로 대조할 `markleaf-vX.Y.Z.apk`가 사이드로드 빌드가
+      # 되고, 그 결과는 잘못된 발행이 아니라 **미발행**이다(불일치 = 배포 중단).
+      - name: Stash the store release outputs
+        run: |
+          set -euo pipefail
+          mkdir -p staging
+          cp "$STORE_APK" staging/store.apk
+          cp app/build/outputs/mapping/release/mapping.txt staging/store-mapping.txt
+          test -s staging/store.apk
+          test -s staging/store-mapping.txt
+          ls -lh staging/store.apk staging/store-mapping.txt
+
+      - name: Verify Play Console AAB exists
+        if: vars.MARKLEAF_PLAY_AAB == 'true'
+        run: |
+          AAB="app/build/outputs/bundle/release/app-release.aab"
+          test -f "$AAB"
+          test -s "$AAB"
+          ls -lh "$AAB"
+
+      - name: Verify R8 mapping exists
+        run: |
+          MAPPING="app/build/outputs/mapping/release/mapping.txt"
+          test -f "$MAPPING"
+          test -s "$MAPPING"
+          ls -lh "$MAPPING"
+
+      - name: Upload Play Console AAB artifact
+        if: vars.MARKLEAF_PLAY_AAB == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: markleaf-release-aab
+          path: app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          # Play Console 업로드용 산출물이라 업로드가 끝나면 쓸모가 없다.
+          # 릴리스 에셋으로는 배포하지 않으므로 14일이면 충분하다.
+          retention-days: 14
+
+      - name: Upload R8 mapping artifact (release job)
+        uses: actions/upload-artifact@v7
+        with:
+          name: markleaf-release-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          # 영구 사본은 이제 Release 자산 쪽이다(D072). 이 아티팩트는 태그 런의
+          # 다른 산출물과 같은 자리에서 바로 집을 수 있다는 편의로 남기고,
+          # 30일이면 그 용도에는 충분하다.
+          retention-days: 30
+
+      # 여기서부터 사이드로드 채널이다. 위의 store 산출물 검증·스테이징·아티팩트 업로드가
+      # 전부 끝난 뒤여야 한다 — 이 빌드가 `app/build/outputs/` 안의 같은 파일들을 덮어쓴다.
+      - name: Build the signed sideload APK
+        env:
+          MARKLEAF_RELEASE_STORE_FILE: release/markleaf-release.p12
+          MARKLEAF_RELEASE_STORE_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_STORE_PASSWORD }}
+          MARKLEAF_RELEASE_KEY_ALIAS: ${{ secrets.MARKLEAF_RELEASE_KEY_ALIAS }}
+          MARKLEAF_RELEASE_KEY_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_KEY_PASSWORD }}
+          ORG_GRADLE_PROJECT_markleaf.requireReleaseSigning: "true"
+        run: ./gradlew :app:assembleRelease -Pmarkleaf.updater=true
+
+      # 게이트가 실제로 갈라졌는지를 **나가는 파일에서** 확인한다. 빌드 스크립트를 읽어
+      # 확인하는 것은 의도의 확인이고, 여기서 필요한 것은 사실의 확인이다: 이 스텝을
+      # 통과한 두 파일이 그대로 GitHub Release에 붙는다.
+      #
+      # 인증서도 같아야 한다. 다르면 사이드로드 APK는 기존 설치를 업데이트하지 못하고
+      # Android가 설치를 거부한다 — 업데이트 기능을 위해 만든 산출물이 업데이트를 막는다.
+      - name: Verify the sideload APK (certificate + the permission split)
+        run: |
+          set -euo pipefail
+          SIDELOAD_APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$SIDELOAD_APK"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$SIDELOAD_APK" > sideload-signing-report.txt
+          cat sideload-signing-report.txt
+          ACTUAL_SHA256="$(awk -F': ' '/certificate SHA-256 digest/ { print tolower($3); exit }' sideload-signing-report.txt)"
+          EXPECTED_SHA256="$(printf '%s' "$MARKLEAF_RELEASE_CERT_SHA256" | tr 'A-F' 'a-f')"
+          printf 'ACTUAL_SHA256=%s\n' "$ACTUAL_SHA256"
+          printf 'EXPECTED_SHA256=%s\n' "$EXPECTED_SHA256"
+          test -n "$ACTUAL_SHA256"
+          test "$ACTUAL_SHA256" = "$EXPECTED_SHA256"
+          # 덤프를 파일로 먼저 받는 이유: 파이프로 바로 `grep -c` 하면 aapt2 가 실패했을 때도
+          # grep 이 빈 입력에 대해 "0" 을 내놓아 **store 쪽 단언이 거짓으로 통과한다.**
+          # 여기서 검사가 통과했다는 것은 "INTERNET 이 없다"여야지 "확인하지 못했다"이면 안 된다.
+          "$BUILD_TOOLS/aapt2" dump permissions staging/store.apk > store-permissions.txt
+          "$BUILD_TOOLS/aapt2" dump permissions "$SIDELOAD_APK" > sideload-permissions.txt
+          cat store-permissions.txt sideload-permissions.txt
+          # 덤프가 실제로 권한을 읽었다는 증거. 두 APK 모두 VIBRATE 를 선언하므로, 이 줄이
+          # 없으면 덤프가 비었거나 우리가 읽는 형식이 바뀐 것이다.
+          grep -q 'android.permission.VIBRATE' store-permissions.txt
+          grep -q 'android.permission.VIBRATE' sideload-permissions.txt
+          STORE_INTERNET="$(grep -c 'android.permission.INTERNET' store-permissions.txt || true)"
+          SIDELOAD_INTERNET="$(grep -c 'android.permission.INTERNET' sideload-permissions.txt || true)"
+          printf 'store INTERNET=%s / sideload INTERNET=%s\n' "$STORE_INTERNET" "$SIDELOAD_INTERNET"
+          test "$STORE_INTERNET" = "0"
+          test "$SIDELOAD_INTERNET" = "1"
+          cp "$SIDELOAD_APK" staging/sideload.apk
+          cp app/build/outputs/mapping/release/mapping.txt staging/sideload-mapping.txt
+          test -s staging/sideload.apk
+          test -s staging/sideload-mapping.txt
+
+      # 사이드로드 업데이트 확인이 읽는 정적 JSON. **값은 전부 방금 만든 산출물에서 뽑는다** —
+      # 버전은 APK의 badging에서, 크기와 해시는 실제로 붙일 파일에서. 같은 값을 빌드 스크립트나
+      # 태그 이름에서 다시 적으면 그 사본이 언젠가 산출물과 어긋나고, 어긋난 manifest는
+      # 사용자에게 "업데이트가 있다고 했는데 설치가 안 된다"로 나타난다.
+      #
+      # Release 자산으로 붙이는 이유는 D075에 적었다. 요약하면 `main`이 보호 브랜치라 태그 런이
+      # `docs/`에 커밋을 밀 수 없어서, GitHub Pages 경로는 릴리스마다 사람이 PR을 하나 머지해야
+      # 성립한다 — D072가 없애려던 바로 그 "사람이 기억해야만 도는 단계"다.
+      - name: Write the sideload update manifest
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          BADGING="$("$BUILD_TOOLS/aapt2" dump badging staging/sideload.apk)"
+          # 진단용: 이 assertion 체인이 처음 실전에서 실패했을 때(2026-09-14, v2.42.0
+          # 첫 태그 시도) `test`가 조용히 실패해 원인을 알 수 없었다. 형제 스텝들
+          # (서명 인증서 검증)이 이미 하는 것처럼, 추출값을 판정 전에 그대로 찍는다.
+          # 전체를 찍는 이유: VERSION_CODE/VERSION_NAME은 `package:` 줄에서, MIN_SDK는
+          # 별도의 `minSdkVersion:` 줄에서 파싱한다 — 하나만 찍으면 셋 중 어느 게 실패
+          # 원인인지에 따라 또 한 번 태그를 낭비할 수 있다.
+          printf 'BADGING (full):\n%s\n' "$BADGING"
+          # 앞의 공백까지 패턴에 넣는 이유: 같은 줄에 `platformBuildVersionCode` 처럼 끝이
+          # 같은 필드가 함께 오고, 앞을 열어 두면 greedy 매칭이 그쪽을 집을 수 있다.
+          VERSION_CODE="$(printf '%s\n' "$BADGING" | grep -o "[[:space:]]versionCode='[0-9]*'" | head -n 1 | tr -dc '0-9' || true)"
+          VERSION_NAME="$(printf '%s\n' "$BADGING" | grep -o "[[:space:]]versionName='[^']*'" | head -n 1 | sed "s/.*='//; s/'$//" || true)"
+          # v2.42.0 첫 태그 시도(run #896)가 여기서 조용히 실패한 원인: aapt2 dump badging은
+          # `sdkVersion:`이 아니라 `minSdkVersion:'26'`으로 찍는다(aapt v1과 다른 필드명).
+          # `^sdkVersion:`로 찾으면 항상 빈 문자열이 되어 뒤의 `test -n "$MIN_SDK"`가 실패한다.
+          MIN_SDK="$(printf '%s\n' "$BADGING" | grep -o "^minSdkVersion:'[0-9]*'" | head -n 1 | tr -dc '0-9' || true)"
+          printf 'VERSION_CODE=%s\n' "$VERSION_CODE"
+          printf 'VERSION_NAME=%s\n' "$VERSION_NAME"
+          printf 'MIN_SDK=%s\n' "$MIN_SDK"
+          printf 'GITHUB_REF_NAME=%s (expected versionName=%s)\n' "$GITHUB_REF_NAME" "${GITHUB_REF_NAME#v}"
+          test -n "$VERSION_CODE"
+          test -n "$VERSION_NAME"
+          test -n "$MIN_SDK"
+          # 태그와 APK가 같은 버전을 말하는지 여기서 막는다. 어긋난 채로 발행되면 앱은 새
+          # 버전이라며 배너를 띄운 뒤 이미 깔린 것과 같은 versionCode를 내려받게 한다.
+          test "$VERSION_NAME" = "${GITHUB_REF_NAME#v}"
+          export MANIFEST_VERSION_CODE="$VERSION_CODE"
+          export MANIFEST_VERSION_NAME="$VERSION_NAME"
+          export MANIFEST_MIN_SDK="$MIN_SDK"
+          MANIFEST_SIZE="$(stat -c %s staging/sideload.apk)"
+          MANIFEST_SHA256="$(sha256sum staging/sideload.apk | awk '{ print $1 }')"
+          export MANIFEST_SIZE MANIFEST_SHA256
+          export MANIFEST_APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/markleaf-${GITHUB_REF_NAME}-sideload.apk"
+          export MANIFEST_NOTES_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          python3 - > staging/update.json <<'PY'
+          import json, os
+
+          print(json.dumps({
+              "versionCode": int(os.environ["MANIFEST_VERSION_CODE"]),
+              "versionName": os.environ["MANIFEST_VERSION_NAME"],
+              "apkUrl": os.environ["MANIFEST_APK_URL"],
+              "apkSizeBytes": int(os.environ["MANIFEST_SIZE"]),
+              "sha256": os.environ["MANIFEST_SHA256"],
+              "minSdk": int(os.environ["MANIFEST_MIN_SDK"]),
+              "releaseNotesUrl": os.environ["MANIFEST_NOTES_URL"],
+          }, indent=2))
+          PY
+          cat staging/update.json
+          # 앱의 파서가 거부하는 값이 하나라도 있으면 배너는 영원히 뜨지 않고, 그 실패는
+          # 조용하다(`UpdateManifestParser`는 의심스러우면 null이다). 그러니 발행 전에 같은
+          # 규칙을 여기서 한 번 돌린다.
+          python3 -c "
+          import json, sys
+          d = json.load(open('staging/update.json'))
+          assert d['versionCode'] > 0, d
+          assert d['versionName'].strip(), d
+          assert d['apkUrl'].startswith('https://'), d
+          assert d['apkSizeBytes'] > 0, d
+          assert len(d['sha256']) == 64, d
+          assert d['minSdk'] > 0, d
+          assert d['releaseNotesUrl'].startswith('https://'), d
+          "
+
+      # 자산 목록의 세 복사본 중 하나다. `scripts/verify-release-assets.ps1`이 이 스텝의
+      # `cp` 대상과 아래 `gh release create` 인자와 문서 마커를 대조하므로, 목록을 바꿀 때는
+      # 셋을 함께 고쳐야 한다(D062·D064·D072).
+      - name: Prepare release asset
+        run: |
+          set -euo pipefail
+          cp staging/store.apk "markleaf-${GITHUB_REF_NAME}.apk"
+          cp staging/store-mapping.txt "markleaf-${GITHUB_REF_NAME}.mapping.txt"
+          cp staging/sideload.apk "markleaf-${GITHUB_REF_NAME}-sideload.apk"
+          cp staging/sideload-mapping.txt "markleaf-${GITHUB_REF_NAME}-sideload.mapping.txt"
+          cp staging/update.json update.json
+          test -s "markleaf-${GITHUB_REF_NAME}.apk"
+          test -s "markleaf-${GITHUB_REF_NAME}.mapping.txt"
+          test -s "markleaf-${GITHUB_REF_NAME}-sideload.apk"
+          test -s "markleaf-${GITHUB_REF_NAME}-sideload.mapping.txt"
+          test -s update.json
+          ls -lh "markleaf-${GITHUB_REF_NAME}.apk" "markleaf-${GITHUB_REF_NAME}.mapping.txt" "markleaf-${GITHUB_REF_NAME}-sideload.apk" "markleaf-${GITHUB_REF_NAME}-sideload.mapping.txt" update.json
+
+      - name: Prepare release notes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v version="$VERSION" '
+            BEGIN { heading = "## v" version }
+            index($0, heading) == 1 && (length($0) == length(heading) || substr($0, length(heading) + 1, 1) == " " || substr($0, length(heading) + 1, 1) == "-") {
+              sub(/^## /, "")
+              sub(/ - [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/, "")
+              print
+              exit
+            }
+          ' CHANGELOG.md > release-title.txt
+          test -s release-title.txt
+          awk -v version="$VERSION" '
+            BEGIN { heading = "## v" version }
+            index($0, heading) == 1 && (length($0) == length(heading) || substr($0, length(heading) + 1, 1) == " " || substr($0, length(heading) + 1, 1) == "-") {
+              found = 1; next
+            }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+
+      # Idempotent so the job can be re-run. The GitLab publish below can fail
+      # for reasons that are fixed outside this workflow — a token scope, a tag
+      # not yet on GitLab — and the fix is "re-run the job". `gh release create`
+      # fails on an existing release, so without this the re-run would die here
+      # and never reach the step that actually needed retrying.
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "GitHub release $GITHUB_REF_NAME already exists; leaving it untouched."
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            "markleaf-${GITHUB_REF_NAME}.apk" \
+            "markleaf-${GITHUB_REF_NAME}.mapping.txt" \
+            "markleaf-${GITHUB_REF_NAME}-sideload.apk" \
+            "markleaf-${GITHUB_REF_NAME}-sideload.mapping.txt" \
+            "update.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$(cat release-title.txt)" \
+            --notes-file release-notes.md
+
+      # The four versioned files the GitLab Release carries. Built here rather
+      # than on GitLab because GitLab's tag pipeline has not run since its
+      # monthly CI minutes ran out (#252) — the APIs below do not consume them,
+      # only the pipeline did.
+      #
+      # Both steps run only when the repository variable GITLAB_RELEASE_MIRROR
+      # is 'true'. It IS set as of 2026-08-05 (v2.32.2) — turned on deliberately
+      # while GITLAB_TOKEN still carries only `write_repository`, so the publish
+      # step below fails on every tag with HTTP 403 and reddens this job.
+      #
+      # That is a known, accepted state, not a defect to re-diagnose: v2.32.2
+      # confirmed the cause empirically, and the failure lands after step
+      # `Create GitHub release`, so the APK is already published when it hits.
+      # Nothing about the GitHub release path depends on it. Artifacts have a
+      # permanent home in D:\Build, gated before the tag by
+      # verify-release-export.ps1; GitLab mirrors refs, not artifacts (D066).
+      #
+      # To make the job green again, do one of two things — do not just re-read
+      # this comment and assume it is stale:
+      #   * re-issue GITLAB_TOKEN with the `api` scope (then this works), or
+      #   * unset GITLAB_RELEASE_MIRROR (then both steps skip, as before).
+      #
+      # assembleRelease 이 위에서 두 번 돌았고 마지막이 사이드로드 버전이므로(D074), 속성 없이
+      # 도는 이 스텝은 store 구성을 **다시 빌드한다** — 게이트가 소스 세트를 바꾸므로
+      # Gradle 이 up-to-date 로 보지 않는다. 그게 올바른 동작이다: 이 스텝이 내보내는 것은
+      # store 산출물이지 사이드로드 빌드가 아니다. bundleRelease 는 MARKLEAF_PLAY_AAB 가
+      # 설정되지 않으면 위에서 돌지 않으므로(D072), 이 스텝을 되살리면 AAB 는 여기서
+      # 직접 만든다 — 부활 직후 첫 태그가 느리고, 결과는 어느 쪽이든 맞다.
+      - name: Export versioned release artifacts
+        if: vars.GITLAB_RELEASE_MIRROR == 'true'
+        env:
+          MARKLEAF_RELEASE_STORE_FILE: release/markleaf-release.p12
+          MARKLEAF_RELEASE_STORE_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_STORE_PASSWORD }}
+          MARKLEAF_RELEASE_KEY_ALIAS: ${{ secrets.MARKLEAF_RELEASE_KEY_ALIAS }}
+          MARKLEAF_RELEASE_KEY_PASSWORD: ${{ secrets.MARKLEAF_RELEASE_KEY_PASSWORD }}
+          ORG_GRADLE_PROJECT_markleaf.requireReleaseSigning: "true"
+        run: |
+          rm -rf dist
+          ./gradlew :app:exportReleaseArtifacts -Pmarkleaf.releaseExportDir=dist
+          ls -lh dist
+
+      # After the GitHub release, deliberately: GitHub is the primary path and
+      # must not be blocked by the mirror. A failure here still reddens the job
+      # — a mirror that quietly does nothing is what #247 was about — which is
+      # why the ordering above matters: the release is out before this runs.
+      # With the current token this step is expected to fail; see the comment
+      # on the gate above for the two ways to change that.
+      - name: Publish the GitLab release
+        if: vars.GITLAB_RELEASE_MIRROR == 'true'
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+        run: |
+          chmod +x .github/scripts/mirror-release-to-gitlab.sh
+          ./.github/scripts/mirror-release-to-gitlab.sh

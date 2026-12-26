@@ -1,0 +1,16 @@
+Markleaf
+Copyright (c) the Markleaf contributors
+https://github.com/jeiel85/markleaf-android
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This distribution is a modified fork maintained by the ArkUI Project
+(2026-12-25). Modifications are recorded in MODIFICATIONS.md and marked in
+the changed source files.
+
+Third-party components, runtime libraries and on-device speech models, with
+their license texts and attribution notices, are listed under:
+  app/src/main/assets/licenses/
+
+On-device speech models deployed under /product/etc/arkvoice/heavy/ must ship
+with a copy of app/src/main/assets/licenses/heavy/ in the same directory.
