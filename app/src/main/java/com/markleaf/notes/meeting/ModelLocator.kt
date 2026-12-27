@@ -21,7 +21,7 @@ object ModelLocator {
     const val STREAM_TOKENS = "tokens.txt"
 
     /** Models required to record and transcribe; pyannote is optional for now. */
-    val REQUIRED = listOf(SENSE_VOICE, TOKENS, SILERO_VAD, CAM_PLUS)
+    val REQUIRED = listOf(SENSE_VOICE, TOKENS, SILERO_VAD)
 
     val STREAMING = listOf(STREAM_ENCODER, STREAM_DECODER, STREAM_JOINER, STREAM_TOKENS)
 
