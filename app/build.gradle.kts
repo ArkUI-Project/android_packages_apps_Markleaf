@@ -208,6 +208,12 @@ android {
             isIncludeAndroidResources = true
             all {
                 it.systemProperty("robolectric.sqliteMode", "NATIVE")
+                // ArkUI CI: avoid Maven Central 429s while Robolectric fetches
+                // android-all-instrumented jars at test runtime.
+                it.systemProperty(
+                    "robolectric.dependency.repo.url",
+                    "https://maven-central.storage-download.googleapis.com/maven2",
+                )
                 // Gradle's default "short" format prints one frame of a failing
                 // test's exception. That is all the two CalledFromWrongThread
                 // runs of 2026-09-19 and 2026-09-20 left behind (#262): a
