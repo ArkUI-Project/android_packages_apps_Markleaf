@@ -150,8 +150,8 @@ fun MeetingPanel(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "时长 ${MeetingStore.formatElapsed(state.durationMs)}" +
-                                if (state.speakers.isNotEmpty()) " · 说话人：${state.speakers.joinToString("、")}" else "",
+                            "时长 " + MeetingStore.formatElapsed(state.durationMs) +
+                                if (state.speakers.isNotEmpty()) " · 说话人：" + state.speakers.joinToString("、") else "",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -339,7 +339,7 @@ private fun RenameSpeakerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("给“$oldName”改名") },
+        title = { Text("给“" + oldName + "”改名") },
         text = {
             Column {
                 OutlinedTextField(
