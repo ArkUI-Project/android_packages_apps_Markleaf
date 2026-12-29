@@ -1,12 +1,7 @@
 name: Android Build
 
+# ArkUI fork: automatic triggers are disabled; run manually from Actions.
 on:
-  push:
-    branches: [ main ]
-    tags:
-      - 'v*'
-  pull_request:
-    branches: [ main ]
   workflow_dispatch:
     inputs:
       record_roborazzi:

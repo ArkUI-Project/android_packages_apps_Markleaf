@@ -12,20 +12,9 @@
 # change most able to overflow a page through untested.
 name: Landing check
 
+# ArkUI fork: automatic triggers are disabled; run manually from Actions.
+
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'docs/**.html'
-      - 'docs/**.css'
-      - 'scripts/check-landing-overflow.mjs'
-      - '.github/workflows/landing-check.yml'
-  pull_request:
-    paths:
-      - 'docs/**.html'
-      - 'docs/**.css'
-      - 'scripts/check-landing-overflow.mjs'
-      - '.github/workflows/landing-check.yml'
   workflow_dispatch:
 
 permissions:
